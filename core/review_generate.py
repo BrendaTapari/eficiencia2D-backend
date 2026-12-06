@@ -85,13 +85,15 @@ MERGE_PLANE_TOL = 0.30      # m: separación máxima de plano (tolera grosor/pie
 MIN_PANEL_AREA_M2 = 0.01
 
 
-def _coplanar_for_merge(member: GeometryGroup, survivor: GeometryGroup) -> bool:
+def _coplanar_for_merge(
+    member: GeometryGroup, survivor: GeometryGroup, tol_plano: float = MERGE_PLANE_TOL
+) -> bool:
     ns = normalize(survivor.representative_normal)
     nm = normalize(member.representative_normal)
     if abs(dot(ns, nm)) < MERGE_PARALLEL_DOT:
         return False  # direcciones distintas -> no fusionar
     # mismo plano: distancia del centroide del miembro al plano del survivor
-    return abs(dot(ns, member.centroid) - dot(ns, survivor.centroid)) <= MERGE_PLANE_TOL
+    return abs(dot(ns, member.centroid) - dot(ns, survivor.centroid)) <= tol_plano
 
 
 # Tolerancia vertical para decidir si una losa cae en el límite entre dos tramos de
@@ -165,7 +167,15 @@ def apply_merges(
     phase1: Phase1Result,
     merges: List[List[int]],
     overrides: Optional[Dict[int, str]] = None,
+    tol_plano: float = MERGE_PLANE_TOL,
 ) -> Phase1Result:
+    """Funde cada conjunto de `merges` en su grupo de mayor área.
+
+    `tol_plano` es la separación máxima entre el centroide de un miembro y el plano del
+    que sobrevive. La de siempre (`MERGE_PLANE_TOL`) es para lo que elige el usuario; la
+    fusión automática por escala (`_una_placa_por_lugar`) pasa la de su propio detector,
+    que ya midió los planos reales de las placas (ver allí por qué).
+    """
     if not merges:
         return phase1
 
@@ -198,7 +208,7 @@ def apply_merges(
         # dirección/plano se dejan como grupos sueltos (no se funden ni se descartan).
         members = [
             m for m in members
-            if m.id == survivor.id or _coplanar_for_merge(m, survivor)
+            if m.id == survivor.id or _coplanar_for_merge(m, survivor, tol_plano)
         ]
         skipped += len(merge_set) - len(members)
 
@@ -1321,7 +1331,23 @@ def _una_placa_por_lugar(
     if not conjuntos:
         return work, wall_wall_decisions
 
-    fundido = apply_merges(work, conjuntos, overrides)
+    # Los conjuntos ya pasaron el criterio del detector, medido con los planos REALES de
+    # las placas: paralelas y a menos de una placa, o las dos pieles de un muro macizo
+    # (espalda con espalda, a no más de `ESPESOR_MAX_MURO_M`). La guarda de coplanaridad
+    # de `apply_merges` es para la selección del usuario y mide otra cosa —la distancia
+    # entre CENTROIDES, con tope fijo de 30 cm—: en un muro de 30 cm la piel interior
+    # queda a 0.3000002 m del centroide del muro y se rechazaba por micras, en silencio.
+    # Esa piel quedaba como pieza propia en el plano de su cara, a media placa del plano
+    # medio del muro: "montadas una sobre otra (1.5 mm)" a 1:100. Medido en
+    # `Prueba app.obj`: 16 de 100 pieles que el detector manda fundir se perdían así.
+    # Se acepta hasta el mismo alcance que usa el detector, y no más: una cadena de
+    # fusiones no puede alejar un miembro del muro más que eso.
+    from core.services.placas_superpuestas import ESPESOR_MAX_MURO_M
+
+    alcance = max(
+        MERGE_PLANE_TOL, ESPESOR_MAX_MURO_M, PLATE_THICKNESS_M * scale_denom
+    ) + 1e-3
+    fundido = apply_merges(work, conjuntos, overrides, tol_plano=alcance)
     vivos = {g.id for g in fundido.groups}
     by_id = {g.id: g for g in work.groups}
     # Quién absorbió a quién. `apply_merges` puede negarse a fundir un miembro (lo separa
@@ -2082,39 +2108,52 @@ def _resolver_uniones(
 
 
 def _aviso_piezas_mas_finas_que_la_placa(panels: List[Panel], scale_denom: float):
-    """Texto de aviso si alguna pieza mide, de ancho o de alto, menos que el espesor.
+    """Texto de aviso si alguna pieza es más fina que el espesor de la placa.
 
     Una tira más angosta que los 3 mm de la placa no se puede armar parada: es más fina
     que el canto del material con el que se corta. Casi siempre es un elemento del modelo
     que a esta escala queda por debajo de lo que el MDF puede representar (un zócalo, un
     antepecho, el canto de algo). Hasta ahora salía a la plancha sin ningún aviso.
 
+    Se mide el ancho del MATERIAL, no el del rectángulo envolvente (ver
+    `services/piezas_finas.py`): un marco, una L o el borde en serrucho de una escalera
+    tienen la caja grande y son igual de finos; armados quedan de canto y en 3D se ven
+    como una superficie plegada. Si la pieza toca en su mismo plano a otra, se dice cuál:
+    es un pedazo de esa placa y se puede cortar junto con ella.
+
     No se la quita: decidir que sobra es del usuario. Se le dice cuáles son y cuánto
     miden, en centímetros de edificio y en milímetros de plancha.
     """
+    from core.services.piezas_finas import piezas_mas_finas_que_la_placa
+
     limite = PLATE_THICKNESS_M * scale_denom
-    finas = [
-        p for p in panels
-        if p.frame and min(p.width_m, p.height_m) < limite - 1e-9
-    ]
+    finas = piezas_mas_finas_que_la_placa(panels, scale_denom)
     if not finas:
         return None
-    finas.sort(key=lambda p: min(p.width_m, p.height_m))
+    por_id = {p.id: p for p in panels}
+    orden = sorted(finas, key=lambda i: finas[i]["ancho_m"])
 
-    def _una(p: Panel) -> str:
-        chico, grande = sorted((p.width_m, p.height_m))
-        return (
-            f"{p.id} ({grande:.2f} m × {chico * 100:.0f} cm de edificio = "
-            f"{chico / scale_denom * 1000:.1f} mm de plancha)"
+    def _una(pid: str) -> str:
+        p, x = por_id[pid], finas[pid]
+        grande = max(p.width_m, p.height_m)
+        chico = x["ancho_m"]
+        forma = "" if x["por_caja"] else "tira de "
+        texto = (
+            f"{pid} ({forma}{grande:.2f} m × {chico * 100:.0f} cm de edificio = "
+            f"{chico / scale_denom * 1000:.1f} mm de plancha"
         )
+        if x["vecinas"]:
+            texto += f"; en el mismo plano que {', '.join(x['vecinas'][:3])}"
+        return texto + ")"
 
     return (
         f"{len(finas)} pieza(s) miden menos que el espesor de la placa "
         f"({PLATE_THICKNESS_M * 1000:g} mm = {limite * 100:.0f} cm de edificio a "
-        f"1:{scale_denom:g}) y no se pueden armar como placa: "
-        + "; ".join(_una(p) for p in finas[:5])
-        + ("…" if len(finas) > 5 else "")
-        + ". Conviene descartarlas, engrosarlas en el modelo o usar una escala más fina."
+        f"1:{scale_denom:g}) y no se pueden armar como placa: armadas quedan de canto. "
+        + "; ".join(_una(i) for i in orden[:5])
+        + ("…" if len(orden) > 5 else "")
+        + ". Conviene descartarlas, cortarlas junto con la pieza de su mismo plano, "
+        "engrosarlas en el modelo o usar una escala más fina."
     )
 
 
