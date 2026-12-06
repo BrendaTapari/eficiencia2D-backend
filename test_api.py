@@ -48,14 +48,45 @@ def cliente():
     sesiones.olvidar_todo()
 
 
-def _subir(cliente, ruta):
+def _subida(cliente, ruta):
     with open(ruta, "rb") as fh:
         r = cliente.post(
             "/api/upload",
             files={"file": (os.path.basename(ruta), fh, "application/octet-stream")},
         )
     assert r.status_code == 200, r.text[:300]
-    return r.json()["file_id"]
+    return r.json()
+
+
+def _subir(cliente, ruta):
+    return _subida(cliente, ruta)["file_id"]
+
+
+def _fusion_de_muros(topologia):
+    """Dos muros sobre un mismo plano que se tocan (unidos por una junta): lo que el
+    usuario fusiona a mano en el visor. El de mayor área, para medir el caso caro."""
+    import math
+
+    grupos = {g["id"]: g for g in topologia["groups"]}
+
+    def plano(g):
+        n, c = g["representative_normal"], g["centroid"]
+        largo = math.sqrt(n["x"] ** 2 + n["y"] ** 2 + n["z"] ** 2) or 1.0
+        n = (n["x"] / largo, n["y"] / largo, n["z"] / largo)
+        return n, n[0] * c["x"] + n[1] * c["y"] + n[2] * c["z"]
+
+    pares = []
+    for jt in topologia["joints"]:
+        a, b = grupos.get(jt["group_a"]), grupos.get(jt["group_b"])
+        if not a or not b or a["category"] != "wall" or b["category"] != "wall":
+            continue
+        (na, da), (nb, db) = plano(a), plano(b)
+        cos = na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2]
+        if abs(cos) > 0.999 and abs(da - (db if cos > 0 else -db)) < 0.02:
+            pares.append((a.get("total_area", 0) + b.get("total_area", 0), a["id"], b["id"]))
+    assert pares, "el modelo grande no tiene muros coplanares que se toquen"
+    _, ga, gb = max(pares)
+    return [ga, gb]
 
 
 def _base(fid, ruta, escala=100.0):
@@ -266,17 +297,28 @@ def test_presupuesto_despues_de_un_clic_en_el_modelo_grande(cliente):
     pesa menos de 3 MB. Se prueba el PEOR caso: clic apenas llega la primera respuesta,
     sin darle tiempo al cálculo en segundo plano a prever nada."""
     sesiones.olvidar_todo()
-    fid = _subir(cliente, GRANDE)
-    base = _base(fid, GRANDE)
+    subida = _subida(cliente, GRANDE)
+    base = _base(subida["file_id"], GRANDE)
     j, _, mb = _verificar(cliente, base)
     assert mb < MB_POR_RESPUESTA, f"primera respuesta: {mb:.1f} MB"
     acciones = _acciones(j["verificacion"])
     assert len(acciones) >= 4
-    # Un descarte y una fusión, de nudos distintos, encadenados.
+    # Un descarte, otra decisión del reporte y una FUSIÓN, encadenados. La fusión se arma
+    # desde la topología (dos muros coplanares que se tocan, como en el visor) y no del
+    # reporte: desde que `apply_merges` acepta las pieles de muro que antes rechazaba por
+    # micras ("montadas 1.5 mm"), el reporte del modelo grande ya no ofrece fusiones, y la
+    # fusión es el clic más caro. Así siempre queda cronometrada.
     descartar = next(a for a in acciones if a["tipo"] == "descartar")
-    fusionar = next(a for a in reversed(acciones) if a["tipo"] == "fusionar")
+    segundo = next(
+        (a for a in reversed(acciones) if a["tipo"] == "fusionar"),
+        next(a for a in reversed(acciones) if a["tipo"] != "descartar"),
+    )
+    par = _fusion_de_muros(subida["topology"])
+    fusionar = {
+        "tipo": "fusionar", "etiqueta": f"fusionar muros {par}", "aplicar": {"merges": [par]},
+    }
     estado = base
-    for a in (descartar, fusionar):
+    for a in (descartar, segundo, fusionar):
         estado = _con(estado, a)
         j2, dt, mb = _verificar(cliente, estado)
         print(f"clic {a['tipo']}: {dt:.1f} s, servidor {j2['servidor']}")

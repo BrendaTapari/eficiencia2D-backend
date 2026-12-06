@@ -172,12 +172,23 @@ def test_un_modelo_que_arma_da_listo(modelo, scale):
     }[modelo]
     _work, r = _reporte(obj, scale)
     assert r is not None, "el reporte no se pudo calcular"
-    assert r["veredicto"] == "listo", (
+    # Las caras de arriba y de abajo de los dos muros forman una L horizontal de 20 cm de
+    # ancho que el clasificador toma como "piso". Es el ESPESOR de los muros, no una
+    # placa: desde que la pieza fina se mide por el ancho de su material (y no por su
+    # caja, que en una L es grande) se avisa como pieza más fina que la placa donde la
+    # placa ocupa más de 20 cm (1:100 en adelante). Es un aviso correcto y no es de una
+    # unión: las uniones tienen que seguir dando todas bien.
+    otros = [
+        p for p in r["problemas"]
+        if not (p["tipo"] == "pieza_fina" and all(x.startswith("B") for x in p["piezas"]))
+    ]
+    assert not otros and (r["veredicto"] == "listo" or scale * 0.003 > 0.20), (
         f"{modelo} 1:{scale:.0f}: {[(p['titulo'], p['estado']) for p in r['problemas']]}"
     )
     assert r["resumen"]["uniones"] > 0, "no midió ninguna unión: 'listo' no significaría nada"
     assert r["resumen"]["uniones_ok"] == r["resumen"]["uniones"]
-    assert r["resumen"]["piezas_ok"] == r["resumen"]["piezas"]
+    finas = sum(1 for p in r["problemas"] if p["tipo"] == "pieza_fina")
+    assert r["resumen"]["piezas_ok"] == r["resumen"]["piezas"] - finas
     json.dumps(r)        # tiene que poder viajar tal cual
 
 

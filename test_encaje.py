@@ -1558,6 +1558,52 @@ def test_dos_superficies_paralelas_son_una_pieza_si_la_placa_no_entra_dos_veces(
         )
 
 
+def _modelo_muro_con_piel_interior_suelta(espesor):
+    """Muro de `espesor` cuya piel interior el modelo trae partida: el primer metro va
+    con el muro (piel exterior + interior + testeros) y el resto de la piel interior es
+    un grupo suelto, como la piel de un ambiente cortada donde llega un tabique.
+
+    El centroide del muro queda casi sobre su piel exterior (es casi toda su área), así
+    que la piel suelta está a ~`espesor` de él.
+    """
+    e = espesor
+    b = _ObjBuilder()
+    b.quad((0.0, 0.0, e), (8.0, 0.0, e), (8.0, 3.0, e), (0.0, 3.0, e))
+    b.quad((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 3.0, 0.0), (0.0, 3.0, 0.0))
+    b.quad((0.0, 0.0, 0.0), (0.0, 3.0, 0.0), (0.0, 3.0, e), (0.0, 0.0, e))
+    b.quad((1.0, 0.0, 0.0), (1.0, 0.0, e), (1.0, 3.0, e), (1.0, 3.0, 0.0))
+    b.quad((5.0, 0.0, 0.0), (5.0, 3.0, 0.0), (8.0, 3.0, 0.0), (8.0, 0.0, 0.0))
+    return b.text()
+
+
+@pytest.mark.parametrize("scale", (50.0, 100.0))
+def test_la_piel_interior_de_un_muro_grueso_se_funde_aunque_su_centroide_este_lejos(scale):
+    """Las dos pieles de un muro macizo son UNA placa, también si el muro mide más que
+    la tolerancia de coplanaridad de las fusiones del usuario (30 cm entre centroides).
+
+    El detector de placas superpuestas las empareja (espalda con espalda, a menos de
+    `ESPESOR_MAX_MURO_M`), pero `apply_merges` volvía a filtrarlas con la guarda pensada
+    para la selección del usuario y la piel quedaba suelta, en el plano de su cara: a
+    media placa del plano medio del muro. En un modelo real eran 16 pieles y, a 1:100,
+    seis uniones "montadas una sobre otra (1.5 mm)".
+    """
+    from core.review_generate import _una_placa_por_lugar
+
+    parsed = parse_obj(_modelo_muro_con_piel_interior_suelta(0.34))
+    p1 = parse_pipeline("sintetico.obj", parsed["faces"], parsed["warnings"], force_axis="Y")
+    suelta = [
+        g for g in p1.groups
+        if g.category == "wall" and abs(g.centroid.z) < 1e-6 and g.centroid.x > 5.0
+    ]
+    assert len(suelta) == 1, "el modelo tiene que traer la piel interior como grupo propio"
+    work, _ = _una_placa_por_lugar(p1, scale, None, None)
+    vivos = {g.id for g in work.groups}
+    assert suelta[0].id not in vivos, (
+        f"1:{scale:.0f} la piel interior de un muro de 34 cm quedó como pieza aparte"
+    )
+    assert any("UNA sola pieza" in w for w in work.warnings)
+
+
 def test_las_decisiones_del_usuario_sobreviven_a_la_fusion():
     """La decisión es sobre un PAR de piezas; el índice de junta es sólo cómo viaja.
 

@@ -156,7 +156,16 @@ def test_el_registro_no_confunde_grupos_de_otro_armado():
 # (212 -> 229 piezas verificadas en el reporte global, no arman 42 -> 38); a 1:100 suben 2 piezas
 # verificadas y 2 nudos (esquinas contra fachadas partidas en franjas, pendiente).
 #   1:100  (224, 34, 23) -> (226, 36, 21)
-LINEA_BASE_PRUEBA_APP = {50.0: (211, 58, 24), 100.0: (226, 36, 21)}
+#
+# Pieles de muro que se funden de verdad (antes `apply_merges` las rechazaba por micras) y
+# aviso de pieza más fina que la placa por el ancho real de su material, no por su caja.
+# El modelo queda en 279 piezas (16 pieles menos) y a 1:100 no arman 29 -> 20, nudos 33 -> 24,
+# atribuidos al modelo 21 -> 17. Las piezas verificadas bajan 226 -> 225 porque hay menos
+# piezas y porque 7 piezas finas (como el marco del antepecho de la escalera, que armado
+# quedaba de canto) ahora se avisan; en porcentaje suben 78 % -> 81 %. Nada cortado cambia
+# por el aviso: misma geometría en las 42 combinaciones modelo × escala del corpus.
+#   1:100  (226, 36, 21) -> (225, 24, 17)
+LINEA_BASE_PRUEBA_APP = {50.0: (211, 58, 24), 100.0: (225, 24, 17)}
 
 
 @pytest.mark.parametrize("escala", ESCALAS)
