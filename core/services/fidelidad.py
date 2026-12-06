@@ -60,12 +60,17 @@ class Solido:
 
     @classmethod
     def desde_caras(cls, caras, celda: float = 0.5) -> "Solido":
-        T = []
+        # Abanico desde el primer vértice de cada cara, como una lista plana de números
+        # (mismos triángulos, mismo orden; armar tuplas anidadas costaba el doble).
+        plano: List[float] = []
+        agregar = plano.extend
         for f in caras:
-            v = [(p.x, p.y, p.z) for p in f.vertices]
-            for k in range(1, len(v) - 1):
-                T.append((v[0], v[k], v[k + 1]))
-        s = cls(tri=np.asarray(T, dtype=float).reshape(-1, 3, 3), celda=celda)
+            vs = f.vertices
+            p0 = vs[0] if vs else None
+            for k in range(1, len(vs) - 1):
+                p1, p2 = vs[k], vs[k + 1]
+                agregar((p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z))
+        s = cls(tri=np.asarray(plano, dtype=float).reshape(-1, 3, 3), celda=celda)
         for eje in range(3):
             s._indexar(eje)
         return s
@@ -141,7 +146,11 @@ class Solido:
     def _coeficientes(self, eje: int, celda):
         """Los triángulos de una columna de la grilla, ya preparados para el cruce. Se
         guardan: cada consulta volvía a juntar y a preparar los mismos (en el modelo
-        grande, miles de triángulos por columna)."""
+        grande, miles de triángulos por columna).
+
+        Sólo quedan los que el rayo puede cruzar: uno que se ve de canto desde el rayo
+        (`|den| <= 1e-14`, p. ej. un muro para el rayo vertical) nunca cuenta, porque la
+        condición de cruce empieza por `ok`. Quitarlo no cambia ninguna cuenta."""
         cache = self.__dict__.setdefault("_pre", {})
         k = (eje, celda)
         if k in cache:
@@ -152,14 +161,16 @@ class Solido:
             return None
         a, b = [q for q in range(3) if q != eje]
         T = self.tri[cand]
-        x0, y0 = T[:, 0, a][None, :], T[:, 0, b][None, :]
-        x1, y1 = T[:, 1, a][None, :], T[:, 1, b][None, :]
-        x2, y2 = T[:, 2, a][None, :], T[:, 2, b][None, :]
-        z0, z1, z2 = T[:, 0, eje][None, :], T[:, 1, eje][None, :], T[:, 2, eje][None, :]
+        x0, y0 = T[:, 0, a], T[:, 0, b]
+        x1, y1 = T[:, 1, a], T[:, 1, b]
+        x2, y2 = T[:, 2, a], T[:, 2, b]
         den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
         ok = np.abs(den) > 1e-14
-        den = np.where(ok, den, 1.0)
-        cache[k] = r = (cand, x0, y0, x1, y1, x2, y2, z0, z1, z2, den, ok)
+        if not ok.any():
+            cache[k] = None
+            return None
+        T = T[ok]
+        cache[k] = r = _Columna(T, a, b, eje, den[ok], celda, self.celda)
         return r
 
     def _cruces_varios(self, P: np.ndarray, eje: int) -> np.ndarray:
@@ -172,27 +183,22 @@ class Solido:
         ci_o, cj_o = ci[orden], cj[orden]
         corte = np.nonzero((np.diff(ci_o) != 0) | (np.diff(cj_o) != 0))[0] + 1
         bordes = np.concatenate([[0], corte, [len(orden)]])
-        indice = self._indices[eje]
         for m in range(len(bordes) - 1):
             sel = orden[bordes[m]:bordes[m + 1]]
             celda = (int(ci_o[bordes[m]]), int(cj_o[bordes[m]]))
-            pre = self._coeficientes(eje, celda)
-            if pre is None:
+            col = self._coeficientes(eje, celda)
+            if col is None:
                 continue
-            cand, x0, y0, x1, y1, x2, y2, z0, z1, z2, den, ok = pre
-            # En bloques: una celda densa del modelo cruzada con miles de puntos no puede
-            # ser una sola matriz (medido: se quedaba sin memoria).
-            bloque = max(1, _MAX_ELEMENTOS // max(len(cand), 1))
-            for i0 in range(0, len(sel), bloque):
-                s_ = sel[i0:i0 + bloque]
-                pa = P[s_, a][:, None]
-                pb = P[s_, b][:, None]
-                l0 = ((y1 - y2) * (pa - x2) + (x2 - x1) * (pb - y2)) / den
-                l1 = ((y2 - y0) * (pa - x2) + (x0 - x2) * (pb - y2)) / den
-                l2 = 1.0 - l0 - l1
-                dentro = ok & (l0 >= 0) & (l1 >= 0) & (l2 >= 0)
-                z = l0 * z0 + l1 * z1 + l2 * z2
-                out[s_] = (dentro & (z > P[s_, eje][:, None])).sum(axis=1)
+            # Los puntos de una MISMA recta del rayo (mismas coordenadas a y b; p. ej.
+            # las alturas de una muestra de planta con el rayo vertical, o una fila de la
+            # grilla con el rayo horizontal) cruzan los mismos triángulos en los mismos
+            # puntos: sólo cambia desde dónde se cuenta. Se calcula el cruce una vez por
+            # recta y después se cuenta, para cada punto, cuántos cruces quedan por
+            # delante. Mismas operaciones con los mismos números: resultado idéntico.
+            rectas, inv = _rectas(P[sel, a], P[sel, b])
+            filas, alturas = col.cruces(rectas)
+            if len(filas):
+                out[sel] = _cuantos_por_delante(filas, alturas, inv, P[sel, eje], len(rectas))
         return out
 
     def distancia_a_caras(self, p, hasta: float = 0.05) -> float:
@@ -275,6 +281,202 @@ class Solido:
                 normal is not None and self.entre_laminas(P[k], normal)
             )
         return out
+
+
+# ---------------------------------------------------------------------------
+# Una columna de la grilla de `Solido`, preparada para contar cruces rápido sin cambiar
+# ninguna cuenta.
+# ---------------------------------------------------------------------------
+
+# Una columna con más triángulos que esto se subdivide en sub-celdas.
+_SUBDIVIDIR_DESDE = 256
+# ... y recién cuando ya recibió más rectas que esto (ver `_Columna.cruces`).
+_SUBDIVIDIR_CON_RECTAS = 8
+# Tope de entradas (triángulo, sub-celda) de una columna subdividida.
+_MAX_ENTRADAS = 1_000_000
+# Error de redondeo unitario de un double (IEEE 754, redondeo al más cercano).
+_U = 2.0 ** -53
+# Factor de seguridad sobre la cota de error de redondeo (ver `_Columna._margen`).
+_SEGURIDAD = 1000.0
+# Holgura extra al asignar sub-celdas, muy por encima del redondeo de esa cuenta.
+_HOLGURA_M = 1e-7
+
+
+class _Columna:
+    """Los triángulos de una columna (sin los que el rayo ve de canto) y sus coeficientes.
+
+    El cruce de una recta del rayo con un triángulo se decide con sus coordenadas
+    baricéntricas, EXACTAMENTE con las mismas operaciones de siempre. Lo único nuevo es no
+    hacer la cuenta para los pares recta-triángulo donde se puede DEMOSTRAR que daría "no
+    cruza": la recta pasa lejos de la caja del triángulo (en el plano de la grilla).
+
+    La demostración, por triángulo: si un punto está fuera de la caja del triángulo por
+    m, alguna coordenada baricéntrica exacta es < -m / (2 S) (S = lado mayor de la caja).
+    Las calculadas difieren de las exactas a lo sumo en E (cota estándar de redondeo de
+    las mismas operaciones, ver `_margen`). Con m > 2 S E las tres calculadas no pueden
+    ser >= 0 a la vez: la cuenta original daba "no cruza". Se usa m = 2 S E x 1000. Un
+    triángulo mal condicionado (casi de canto) tiene E enorme y nunca se descarta. Así la
+    cuenta da el mismo número de cruces, bit a bit, que recorriendo todos los triángulos.
+    """
+
+    def __init__(self, T, a, b, eje, den, celda, c):
+        x0, y0 = T[:, 0, a], T[:, 0, b]
+        x1, y1 = T[:, 1, a], T[:, 1, b]
+        x2, y2 = T[:, 2, a], T[:, 2, b]
+        z0, z1, z2 = T[:, 0, eje], T[:, 1, eje], T[:, 2, eje]
+        # Los mismos factores que la cuenta de siempre (mismas restas, mismos números).
+        self.coef = (x2, y2, y1 - y2, x2 - x1, y2 - y0, x0 - x2, den, z0, z1, z2)
+        self.n = len(den)
+        self.sub = None
+        # La subdivisión se arma recién cuando la columna recibe bastantes rectas: para
+        # una o dos consultas cuesta más armarla que recorrer todos los triángulos.
+        self._pendiente = (T[:, :, a], T[:, :, b], celda, c) if self.n > _SUBDIVIDIR_DESDE else None
+        self._rectas_vistas = 0
+
+    @staticmethod
+    def _margen(xa, xb, c, coef) -> np.ndarray:
+        """Distancia fuera de la caja a partir de la cual el triángulo seguro no cruza."""
+        x2, y2, A, C, A2, C2, den, *_ = coef
+        W = xa.max(axis=1) - xa.min(axis=1)
+        H = xb.max(axis=1) - xb.min(axis=1)
+        S = np.maximum(W, H)
+        dabs = np.abs(A * C2) + np.abs(C * A2)
+        dlow = np.abs(den) - 4.01 * _U * dabs          # cota inferior de |den| exacto
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            # |numerador| <= |A| |pa - x2| + |C| |pb - y2| <= 2 S (S + 2c) para un punto
+            # de la columna (la caja del triángulo toca la columna).
+            Q = 2.0 * S * (S + 2.0 * c)
+            Lb = Q / dlow                               # cota de |coordenada baricéntrica|
+            e = 4.02 * _U * (Q + Lb * dabs) / dlow + 1.01 * _U * Lb
+            E = 3.0 * e + 2.01 * _U * (1.0 + 2.0 * Lb + 2.0 * e)
+            M = 2.0 * S * E * _SEGURIDAD
+        M = np.where((dlow > 0) & np.isfinite(M), M, np.inf)
+        return M
+
+    def _subdividir(self, xa, xb, celda, c):
+        M = self._margen(xa, xb, c, self.coef)
+        lo_a, lo_b = celda[0] * c, celda[1] * c
+        amin = xa.min(axis=1) - M - _HOLGURA_M
+        amax = xa.max(axis=1) + M + _HOLGURA_M
+        bmin = xb.min(axis=1) - M - _HOLGURA_M
+        bmax = xb.max(axis=1) + M + _HOLGURA_M
+        # La subdivisión más fina que valga la pena: cada sub-celda tiene que quedarse, en
+        # promedio, con a lo sumo la mitad de los triángulos (si casi todos cubren la
+        # columna entera, como una losa, subdividir no ahorra nada).
+        for G in (16, 8, 4):
+            s = c / G
+            with np.errstate(invalid="ignore"):
+                ka0 = np.clip(np.floor((amin - lo_a) / s), 0, G - 1).astype(np.int64)
+                ka1 = np.clip(np.floor((amax - lo_a) / s), 0, G - 1).astype(np.int64)
+                kb0 = np.clip(np.floor((bmin - lo_b) / s), 0, G - 1).astype(np.int64)
+                kb1 = np.clip(np.floor((bmax - lo_b) / s), 0, G - 1).astype(np.int64)
+            na = ka1 - ka0 + 1
+            nb = kb1 - kb0 + 1
+            cuantas = na * nb
+            total = int(cuantas.sum())
+            if total <= _MAX_ENTRADAS and total <= 0.5 * self.n * G * G:
+                break
+        else:
+            return
+        t = np.repeat(np.arange(self.n, dtype=np.int32), cuantas)
+        inicio = np.repeat(np.cumsum(cuantas) - cuantas, cuantas)
+        k = np.arange(len(t), dtype=np.int64) - inicio
+        nb_t = nb[t]
+        sub = (ka0[t] + k // nb_t) * G + (kb0[t] + k % nb_t)
+        orden = np.argsort(sub, kind="stable")       # dentro de cada sub-celda, en orden
+        sub, t = sub[orden], t[orden]
+        corte = np.searchsorted(sub, np.arange(G * G + 1))
+        self.sub = (G, s, lo_a, lo_b, t, corte)
+
+    def _coef_de(self, idx):
+        return tuple(v[idx] for v in self.coef)
+
+    @staticmethod
+    def _cruces_en(coef, rectas):
+        """(fila de recta, posición del cruce) de cada cruce de esas rectas con esos
+        triángulos: la cuenta de siempre, en bloques para acotar la memoria."""
+        x2, y2, A, C, A2, C2, den, z0, z1, z2 = coef
+        filas, alturas = [], []
+        n = len(den)
+        if not n:
+            return filas, alturas
+        bloque = max(1, _MAX_ELEMENTOS // n)
+        for i0 in range(0, len(rectas), bloque):
+            pa = rectas[i0:i0 + bloque, 0][:, None]
+            pb = rectas[i0:i0 + bloque, 1][:, None]
+            dx = pa - x2
+            dy = pb - y2
+            l0 = (A * dx + C * dy) / den
+            l1 = (A2 * dx + C2 * dy) / den
+            l2 = 1.0 - l0 - l1
+            dentro = (l0 >= 0) & (l1 >= 0) & (l2 >= 0)
+            r_, t_ = np.nonzero(dentro)
+            if len(r_):
+                z = l0[r_, t_] * z0[t_] + l1[r_, t_] * z1[t_] + l2[r_, t_] * z2[t_]
+                valido = ~np.isnan(z)          # `nan > p` es falso: no cuenta
+                filas.append(r_[valido] + i0)
+                alturas.append(z[valido])
+        return filas, alturas
+
+    def cruces(self, rectas):
+        """Todos los cruces de las rectas `(pa, pb)` con la columna: `(filas, alturas)`."""
+        if self._pendiente is not None:
+            self._rectas_vistas += len(rectas)
+            if self._rectas_vistas > _SUBDIVIDIR_CON_RECTAS:
+                pendiente, self._pendiente = self._pendiente, None
+                self._subdividir(*pendiente)
+        if self.sub is None:
+            filas, alturas = self._cruces_en(self.coef, rectas)
+        else:
+            G, s, lo_a, lo_b, t, corte = self.sub
+            ka = np.clip(np.floor((rectas[:, 0] - lo_a) / s), 0, G - 1).astype(np.int64)
+            kb = np.clip(np.floor((rectas[:, 1] - lo_b) / s), 0, G - 1).astype(np.int64)
+            celda = ka * G + kb
+            filas, alturas = [], []
+            for q in np.unique(celda):
+                cuales = np.nonzero(celda == q)[0]
+                coef = self._coef_de(t[corte[q]:corte[q + 1]])
+                f_, z_ = self._cruces_en(coef, rectas[cuales])
+                filas.extend(cuales[f] for f in f_)
+                alturas.extend(z_)
+        if not filas:
+            return np.zeros(0, dtype=np.int64), np.zeros(0)
+        return np.concatenate(filas), np.concatenate(alturas)
+
+
+def _rectas(pa: np.ndarray, pb: np.ndarray):
+    """Rectas distintas `(pa, pb)` (por igualdad de números) y a cuál va cada punto."""
+    if len(pa) == 1:
+        return np.array([[pa[0], pb[0]]]), np.zeros(1, dtype=np.int64)
+    orden = np.lexsort((pb, pa))
+    a_o, b_o = pa[orden], pb[orden]
+    nueva = np.empty(len(orden), dtype=bool)
+    nueva[0] = True
+    nueva[1:] = (a_o[1:] != a_o[:-1]) | (b_o[1:] != b_o[:-1])
+    cual = np.cumsum(nueva) - 1
+    inv = np.empty(len(orden), dtype=np.int64)
+    inv[orden] = cual
+    return np.column_stack([a_o[nueva], b_o[nueva]]), inv
+
+
+def _cuantos_por_delante(fila_c, z_c, fila_q, p_q, n_filas) -> np.ndarray:
+    """Para cada consulta (fila `fila_q`, posición `p_q`): cuántos cruces de su misma fila
+    tienen `z_c > p_q`. Exacto: un solo orden de (fila, valor) donde, a valor igual, el
+    cruce va antes que la consulta (z == p no cuenta, como en `z > p`)."""
+    nc = len(z_c)
+    fila = np.concatenate([fila_c, fila_q])
+    val = np.concatenate([z_c, p_q])
+    tipo = np.concatenate([np.zeros(nc, dtype=np.int8), np.ones(len(p_q), dtype=np.int8)])
+    orden = np.lexsort((tipo, val, fila))
+    es_cruce = orden < nc
+    hasta_aca = np.cumsum(es_cruce)                 # cruces en el orden hasta cada posición
+    por_fila = np.bincount(fila_c, minlength=n_filas)
+    antes_de_la_fila = np.cumsum(por_fila) - por_fila
+    pos = np.empty(len(orden), dtype=np.int64)
+    pos[orden] = np.arange(len(orden))
+    pq = pos[nc:]
+    no_mayores = hasta_aca[pq] - antes_de_la_fila[fila_q]
+    return por_fila[fila_q] - no_mayores
 
 
 def _distancia_punto_triangulos(p: np.ndarray, T: np.ndarray) -> np.ndarray:

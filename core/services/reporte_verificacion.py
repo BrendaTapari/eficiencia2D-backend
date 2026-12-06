@@ -768,27 +768,54 @@ def construir_reporte(
     terminaciones = agrupar(de_terminacion)
 
     # --- piezas más finas que la placa --------------------------------------------
-    limite = PLATE_THICKNESS_M * escala
+    # Por el ancho del MATERIAL, no por el rectángulo envolvente: un marco o el borde en
+    # serrucho de una escalera tienen la caja grande y son igual de finos (ver
+    # `piezas_finas`). Si tocan en su mismo plano a otra pieza, se ofrece cortarlas juntas.
+    from core.services.piezas_finas import piezas_mas_finas_que_la_placa
+
+    finas = piezas_mas_finas_que_la_placa(
+        [p for p in panels if p.id in piezas], escala
+    )
+    grupo_de = {p.id: p.source_group_id for p in panels}
     for p in panels:
-        if p.id not in piezas:
+        if p.id not in piezas or p.id not in finas:
             continue
-        chico = min(p.width_m, p.height_m)
-        if chico >= limite - 1e-9:
-            continue
+        chico = finas[p.id]["ancho_m"]
+        vecinas = [
+            v for v in finas[p.id]["vecinas"]
+            if grupo_de.get(v) is not None and (
+                puede_fusionar is None or puede_fusionar(p.source_group_id, grupo_de[v])
+            )
+        ]
         mm = chico / escala * 1000.0
         piezas[p.id]["estado"] = _peor(piezas[p.id]["estado"], "revisar")
         piezas[p.id]["problemas"] += 1
         o = (p.frame or {}).get("origin") or {"x": 0.0, "y": 0.0, "z": 0.0}
         sugerida = _escala_usual_hasta(chico / PLATE_THICKNESS_M, escala)
+        quien = "decidir" if vecinas else ("escala" if sugerida else "modelo")
+        acciones = []
+        if vecinas:
+            acciones.append({
+                "tipo": "fusionar",
+                "etiqueta": f"Cortarla junto con {', '.join(vecinas)} (mismo plano)",
+                "aplicar": {"merges": [[p.source_group_id] + [grupo_de[v] for v in vecinas]]},
+            })
+        detalle = _EXPLICACION["pieza_fina"] + f" En el edificio son {chico * 100:.0f} cm."
+        if not finas[p.id]["por_caja"]:
+            detalle += (
+                " Es una tira (un marco, un borde) más angosta que la placa: armada queda "
+                "de canto y se ve como una superficie plegada."
+            )
+        if vecinas:
+            detalle += f" Está en el mismo plano que {', '.join(vecinas)} y la toca."
         problemas.append({
             "tipo": "pieza_fina",
             "estado": "revisar",
-            "quien": "escala" if sugerida else "modelo",
-            "quien_texto": _QUIEN_TEXTO["escala" if sugerida else "modelo"],
+            "quien": quien,
+            "quien_texto": _QUIEN_TEXTO[quien],
             "escala_sugerida": sugerida,
             "titulo": f"{p.id} mide {mm:.1f} mm de ancho: menos que la placa",
-            "detalle": _EXPLICACION["pieza_fina"]
-            + f" En el edificio son {chico * 100:.0f} cm.",
+            "detalle": detalle,
             "cantidad": 1,
             "peor_mm": _mm(mm),
             "peor_cm_edificio": round(chico * 100.0, 1),
@@ -797,7 +824,7 @@ def construir_reporte(
             "pieza_comun": None,
             "punto": {"x": round(o["x"], 4), "y": round(o["y"], 4), "z": round(o["z"], 4)},
             "uniones": [],
-            "acciones": [
+            "acciones": acciones + [
                 {
                     "tipo": "descartar",
                     "etiqueta": f"No cortar {p.id}",
